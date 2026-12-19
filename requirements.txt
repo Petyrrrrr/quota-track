@@ -1,0 +1,5 @@
+# macOS menu bar app. The Windows widget only needs the standard library.
+rumps==0.4.0; sys_platform == "darwin"
+# pyobjc 12 dropped Python 3.9, which is the macOS system Python.
+pyobjc-core==11.1; sys_platform == "darwin"
+pyobjc-framework-Cocoa==11.1; sys_platform == "darwin"

@@ -1,21 +1,14 @@
-import argparse
-import concurrent.futures
-import json
+"""Floating desktop widget for Windows (tkinter)."""
 import math
-import os
-import queue
-import shutil
-import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
-from datetime import datetime
+
+from providers import QUOTAS, fetch_quotas
 
 REFRESH_MS = 5 * 60 * 1000
-CREATE_NO_WINDOW = 0x08000000
 WIDGET_WIDTH = 128
-WIDGET_HEIGHT = 83
 CORNER_RADIUS = 12
 CHROMA_KEY = "#010203"
 
@@ -33,158 +26,18 @@ AMBER = "#f7c454"
 RED = "#ff707c"
 ACCENT_SYNC = "#56b6f7"
 
-
-def run_codex_request():
-    codex = shutil.which("codex")
-    if not codex:
-        raise RuntimeError("Codex CLI was not found")
-    process = subprocess.Popen(
-        [codex, "app-server", "--stdio"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        creationflags=CREATE_NO_WINDOW,
-    )
-    replies = queue.Queue()
-
-    def read_replies():
-        for line in process.stdout:
-            replies.put(line)
-
-    reader = threading.Thread(target=read_replies, daemon=True)
-    reader.start()
-
-    def send(message):
-        process.stdin.write(json.dumps(message) + "\n")
-        process.stdin.flush()
-
-    def wait_for(request_id):
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            try:
-                line = replies.get(timeout=max(0.1, deadline - time.monotonic()))
-            except queue.Empty:
-                break
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if message.get("id") == request_id:
-                if "error" in message:
-                    raise RuntimeError(message["error"].get("message", "Codex request failed"))
-                return message.get("result", {})
-        raise RuntimeError("Codex request timed out")
-
-    try:
-        send({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {"clientInfo": {
-                "name": "agent_quota_widget",
-                "title": "Agent Quota Widget",
-                "version": "1.0.0",
-            }},
-        })
-        wait_for(1)
-        send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
-        send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
-        result = wait_for(2)
-    finally:
-        if process.stdin:
-            process.stdin.close()
-        process.terminate()
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            process.kill()
-
-    limits = result.get("rateLimitsByLimitId", {}).get("codex") or result.get("rateLimits", {})
-    windows = [limits.get("primary"), limits.get("secondary")]
-    weekly = next(
-        (window for window in windows if window and window.get("windowDurationMins") == 10080),
-        None,
-    )
-    if not weekly or weekly.get("usedPercent") is None:
-        raise RuntimeError("Codex did not report a weekly limit")
-    return {
-        "remaining": max(0.0, min(100.0, 100.0 - float(weekly["usedPercent"]))),
-        "reset": float(weekly["resetsAt"]) if weekly.get("resetsAt") else None,
-    }
-
-
-def parse_reset(value):
-    if not value:
-        return None
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-
-
-def run_antigravity_request():
-    agy = shutil.which("agy")
-    if not agy:
-        raise RuntimeError("Antigravity CLI was not found")
-    env = os.environ.copy()
-    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-    completed = subprocess.run(
-        [agy, "usage", "--json"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        creationflags=CREATE_NO_WINDOW,
-        env=env,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError("Antigravity usage request failed")
-    payload = json.loads(completed.stdout)
-    if payload.get("status") != "SUCCESS":
-        raise RuntimeError("Antigravity usage was unavailable")
-    groups = payload.get("command", {}).get("data", {}).get("groups", [])
-    gemini = next((group for group in groups if group.get("name") == "Gemini Models"), None)
-    if not gemini:
-        raise RuntimeError("Antigravity did not report Gemini quotas")
-    buckets = {bucket.get("id"): bucket for bucket in gemini.get("buckets", [])}
-    result = {}
-    for key, bucket_id in (("five_hour", "gemini-5h"), ("weekly", "gemini-weekly")):
-        bucket = buckets.get(bucket_id)
-        if not bucket or bucket.get("remaining_fraction") is None:
-            raise RuntimeError(f"Antigravity did not report {bucket_id}")
-        result[key] = {
-            "remaining": max(0.0, min(100.0, float(bucket["remaining_fraction"]) * 100.0)),
-            "reset": parse_reset(bucket.get("reset_time")),
-        }
-    return result
-
-
-def fetch_quotas():
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-        codex_future = executor.submit(run_codex_request)
-        agy_future = executor.submit(run_antigravity_request)
-        codex_error = None
-        agy_error = None
-        try:
-            codex = codex_future.result()
-        except Exception as error:
-            codex = None
-            codex_error = str(error)
-        try:
-            antigravity = agy_future.result()
-        except Exception as error:
-            antigravity = None
-            agy_error = str(error)
-    return {
-        "codex": codex,
-        "antigravity": antigravity,
-        "errors": [error for error in (codex_error, agy_error) if error],
-        "fetched_at": time.time(),
-    }
+# (provider, agent label, [(window, window label), ...]). A row shows the first
+# window the provider reports, so plans with different limits share a row.
+WIDGET_ROWS = [
+    ("codex", "CDX", [("weekly", "WEEK")]),
+    ("antigravity", "AGY", [("five_hour", "5 HRS")]),
+    ("antigravity", "AGY", [("weekly", "WEEK")]),
+    ("kimi", "KIMI", [("five_hour", "5 HRS")]),
+    ("kimi", "KIMI", [("weekly", "WEEK"), ("monthly", "MONTH")]),
+]
+ROW_SPACING = 24
+GROUP_SPACING = 26
+LABELS = {(provider, window): label for provider, window, label in QUOTAS}
 
 
 def reset_label(name, reset_at, now=None):
@@ -228,33 +81,46 @@ class QuotaRow:
     BAR_RIGHT = WIDGET_WIDTH - 11
     BAR_HEIGHT = 2
 
-    def __init__(self, canvas, agent, window, text_y, bar_y):
+    def __init__(self, canvas, provider, agent, windows, text_y):
         self.canvas = canvas
-        self.bar_y = bar_y
+        self.provider = provider
+        self.windows = windows
+        self.window = windows[0][0]
+        self.bar_y = text_y + 9
         self.remaining = None
 
-        self.agent_item = canvas.create_text(
+        canvas.create_text(
             self.BAR_LEFT, text_y, text=agent, anchor="w",
             fill=TEXT, font=("Segoe UI Bold", 8),
         )
         self.window_item = canvas.create_text(
-            41, text_y, text=window, anchor="w",
+            41, text_y, text=windows[0][1], anchor="w",
             fill=MUTED, font=("Segoe UI Semibold", 8),
         )
         self.value_item = canvas.create_text(
             self.BAR_RIGHT, text_y, text="--", anchor="e",
             fill=MUTED, font=("Segoe UI Bold", 9),
         )
-        self.track_item = canvas.create_rectangle(
-            self.BAR_LEFT, bar_y, self.BAR_RIGHT, bar_y + self.BAR_HEIGHT,
+        canvas.create_rectangle(
+            self.BAR_LEFT, self.bar_y, self.BAR_RIGHT, self.bar_y + self.BAR_HEIGHT,
             fill=TRACK, outline="",
         )
         self.fill_item = canvas.create_rectangle(
-            self.BAR_LEFT, bar_y, self.BAR_LEFT, bar_y + self.BAR_HEIGHT,
+            self.BAR_LEFT, self.bar_y, self.BAR_LEFT, self.bar_y + self.BAR_HEIGHT,
             fill=TRACK, outline="", state="hidden",
         )
 
-    def set_value(self, reading):
+    def reading(self, data):
+        return ((data.get(self.provider) or {}).get(self.window))
+
+    def update(self, data):
+        provider_data = data.get(self.provider) or {}
+        for window, label in self.windows:
+            if window in provider_data:
+                self.window = window
+                self.canvas.itemconfigure(self.window_item, text=label)
+                break
+        reading = self.reading(data)
         self.remaining = reading.get("remaining") if reading else None
         color = percentage_color(self.remaining)
         self.canvas.itemconfigure(
@@ -285,7 +151,7 @@ class QuotaWidget(tk.Tk):
         if sys.platform == "win32":
             self.attributes("-transparentcolor", CHROMA_KEY)
         self.resizable(False, False)
-        self.data = {"codex": None, "antigravity": None}
+        self.data = {}
         self.refreshing = False
         self.hovered = False
         self.refresh_after = None
@@ -299,31 +165,35 @@ class QuotaWidget(tk.Tk):
         self.tooltip_after = None
         self.topmost = tk.BooleanVar(value=True)
 
+        # Lay out rows, with a divider between providers.
+        layout = []
+        dividers = []
+        text_y = 14
+        for index, (provider, agent, windows) in enumerate(WIDGET_ROWS):
+            if index:
+                new_group = provider != WIDGET_ROWS[index - 1][0]
+                if new_group:
+                    dividers.append(text_y + 15)
+                text_y += GROUP_SPACING if new_group else ROW_SPACING
+            layout.append((provider, agent, windows, text_y))
+        height = text_y + 19
+
         self.canvas = tk.Canvas(
-            self, width=WIDGET_WIDTH, height=WIDGET_HEIGHT,
+            self, width=WIDGET_WIDTH, height=height,
             bg=CHROMA_KEY, highlightthickness=0, bd=0,
         )
         self.canvas.pack(fill="both", expand=True)
-
-        card_points = rounded_rect_points(
-            0, 0, WIDGET_WIDTH - 1, WIDGET_HEIGHT - 1, CORNER_RADIUS,
-        )
         self.card_bg = self.canvas.create_polygon(
-            card_points, fill=SURFACE, outline=BORDER, width=1,
+            rounded_rect_points(0, 0, WIDGET_WIDTH - 1, height - 1, CORNER_RADIUS),
+            fill=SURFACE, outline=BORDER, width=1,
         )
         self.top_sheen = self.canvas.create_line(
             CORNER_RADIUS, 1, WIDGET_WIDTH - CORNER_RADIUS, 1,
             fill=TOP_HIGHLIGHT, width=1,
         )
-        self.canvas.create_line(
-            11, 29, WIDGET_WIDTH - 11, 29, fill=DIVIDER, width=1,
-        )
-
-        self.rows = {
-            "codex": QuotaRow(self.canvas, "CDX", "WEEK", text_y=14, bar_y=23),
-            "five_hour": QuotaRow(self.canvas, "AGY", "5 HRS", text_y=40, bar_y=49),
-            "weekly": QuotaRow(self.canvas, "AGY", "WEEK", text_y=64, bar_y=73),
-        }
+        for y in dividers:
+            self.canvas.create_line(11, y, WIDGET_WIDTH - 11, y, fill=DIVIDER, width=1)
+        self.rows = [QuotaRow(self.canvas, *spec) for spec in layout]
 
         self.menu = tk.Menu(
             self, tearoff=False, bg=SURFACE, fg=TEXT,
@@ -339,7 +209,7 @@ class QuotaWidget(tk.Tk):
         self.menu.add_command(label="Exit", command=self.close)
 
         self.bind_controls(self)
-        self.geometry(f"{WIDGET_WIDTH}x{WIDGET_HEIGHT}+{self.winfo_screenwidth() - 152}+60")
+        self.geometry(f"{WIDGET_WIDTH}x{height}+{self.winfo_screenwidth() - 152}+60")
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.after(100, self.refresh)
         self.after(60000, self.update_countdowns)
@@ -442,13 +312,12 @@ class QuotaWidget(tk.Tk):
 
     def render_countdowns(self):
         if self.tooltip and self.tooltip_canvas:
-            codex = self.data.get("codex") or {}
-            antigravity = (self.data.get("antigravity") or {}).get("weekly") or {}
-            text = (
-                f"{reset_label('Codex', codex.get('reset'))}\n"
-                f"{reset_label('Antigravity', antigravity.get('reset'))}"
-            )
-            self.tooltip_canvas.itemconfigure(self.tooltip_text, text=text)
+            lines = []
+            for row in self.rows:
+                reading = row.reading(self.data) or {}
+                name = LABELS.get((row.provider, row.window), row.provider)
+                lines.append(reset_label(name, reading.get("reset")))
+            self.tooltip_canvas.itemconfigure(self.tooltip_text, text="\n".join(lines))
             x1, y1, x2, y2 = self.tooltip_canvas.bbox(self.tooltip_text)
             width = (x2 - x1) + 24
             height = (y2 - y1) + 18
@@ -492,14 +361,12 @@ class QuotaWidget(tk.Tk):
             self.after(0, lambda: self.apply_quotas(result))
 
     def apply_quotas(self, result):
-        if result["codex"]:
-            self.data["codex"] = result["codex"]
-        if result["antigravity"]:
-            self.data["antigravity"] = result["antigravity"]
-        antigravity = self.data.get("antigravity") or {}
-        self.rows["codex"].set_value(self.data.get("codex"))
-        self.rows["five_hour"].set_value(antigravity.get("five_hour"))
-        self.rows["weekly"].set_value(antigravity.get("weekly"))
+        # Keep the last good reading for a provider if this refresh failed.
+        for row in self.rows:
+            if result.get(row.provider):
+                self.data[row.provider] = result[row.provider]
+        for row in self.rows:
+            row.update(self.data)
         self.refreshing = False
         self.update_card_style()
         self.render_countdowns()
@@ -514,18 +381,6 @@ class QuotaWidget(tk.Tk):
         self.destroy()
 
 
-def probe():
-    result = fetch_quotas()
-    normalized = {
-        "codex_week": result["codex"],
-        "antigravity_5h": result["antigravity"]["five_hour"] if result["antigravity"] else None,
-        "antigravity_week": result["antigravity"]["weekly"] if result["antigravity"] else None,
-        "errors": result["errors"],
-    }
-    print(json.dumps(normalized, indent=2))
-    return 1 if result["errors"] else 0
-
-
 def already_running():
     if sys.platform != "win32":
         return False
@@ -534,16 +389,7 @@ def already_running():
     return ctypes.windll.kernel32.GetLastError() == 183
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--probe", action="store_true")
-    args = parser.parse_args()
-    if args.probe:
-        raise SystemExit(probe())
+def run_widget():
     if already_running():
         return
     QuotaWidget().mainloop()
-
-
-if __name__ == "__main__":
-    main()
